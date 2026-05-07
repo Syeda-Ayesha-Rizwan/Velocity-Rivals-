@@ -1,0 +1,1512 @@
+//mkdir -p /home/claude/VelocityRivals && cat > /home/claude/VelocityRivals/VelocityRivals.java << 'JAVAEOF'
+import javax.swing.*;
+import javax.swing.Timer;
+import java.awt.*;
+import java.awt.event.*;
+import java.awt.geom.*;
+import java.awt.image.BufferedImage;
+import java.util.*;
+import java.util.List;
+
+/**
+ * ============================================================
+ *  VELOCITY RIVALS: Adaptive Racing System
+ *  A 2D Java Swing Racing Game with DSA Integration
+ * ============================================================
+ *  DSA Concepts Used:
+ *  - Arrays          : Spatial mapping (road tiles, obstacles)
+ *  - Queue           : Traffic simulation (AI car spawning)
+ *  - Stack           : Event/collision history handling
+ *  - HashMap         : Power-up registry & player stats
+ *  - PriorityQueue   : Score leaderboard management
+ *  - Greedy Algo     : AI lane-change & overtake decisions
+ *  - Tree (JTree-like): UI navigation structure (menus/screens)
+ * ============================================================
+ */
+public class VelocityRivals extends JFrame {
+
+    // ── Screen Dimensions ──────────────────────────────────
+    static final int W = 1200, H = 700;
+
+    // ── Game States (Tree-Node concept for UI navigation) ──
+    enum Screen { MAIN_MENU, MODE_SELECT, THEME_SELECT, GAME_SINGLE, GAME_MULTI, PAUSE, LEADERBOARD, GAME_OVER }
+
+    // ── Themes ──────────────────────────────────────────────
+    enum Theme {
+        DESERT  (new Color(0xC2956C), new Color(0xE8C99A), new Color(0xA0522D), 1.15f, 0.75f, "DESERT HEAT"),
+        MOUNTAIN(new Color(0x6B8E9F), new Color(0xB0C8D4), new Color(0x4A6741), 0.85f, 0.90f, "MOUNTAIN PASS"),
+        HIGHWAY (new Color(0x2C2C2C), new Color(0x555555), new Color(0x1A1A2E), 1.30f, 1.00f, "NEON HIGHWAY");
+
+        final Color roadColor, laneColor, bgColor;
+        final float speedMult, tractionMult;
+        final String label;
+        Theme(Color r, Color l, Color b, float sp, float tr, String lbl) {
+            roadColor=r; laneColor=l; bgColor=b; speedMult=sp; tractionMult=tr; label=lbl;
+        }
+    }
+
+    // ── Power-up Types ──────────────────────────────────────
+    enum PowerUpType { BOOST, SHIELD, MISSILE, OIL_SLICK, SWAP_POS }
+
+    // ══════════════════════════════════════════════════════════
+    //  DATA STRUCTURES
+    // ══════════════════════════════════════════════════════════
+
+    // ARRAY: Road tile grid for spatial collision mapping (16x10 grid)
+    private final int[][] roadGrid = new int[16][10];
+
+    // QUEUE: AI traffic car spawn queue (FIFO)
+    private final Queue<AITrafficCar> trafficSpawnQueue = new LinkedList<>();
+
+    // STACK: Recent collision/event history (LIFO, last 20 events)
+    private final Deque<String> eventStack = new ArrayDeque<>();
+
+    // HASHMAP: Power-up registry <type -> active duration remaining>
+    private final Map<PowerUpType, Integer> player1PowerUps = new HashMap<>();
+    private final Map<PowerUpType, Integer> player2PowerUps = new HashMap<>();
+
+    // PRIORITY QUEUE: Leaderboard sorted by score DESC
+    private final PriorityQueue<ScoreEntry> leaderboard =
+            new PriorityQueue<>((a, b) -> b.score - a.score);
+
+    // LIST: Active AI cars and power-up pickups on track
+    private final List<AITrafficCar> activeCars = new ArrayList<>();
+    private final List<PowerUpPickup> activePickups = new ArrayList<>();
+
+    // ══════════════════════════════════════════════════════════
+    //  GAME STATE
+    // ══════════════════════════════════════════════════════════
+    private Screen currentScreen = Screen.MAIN_MENU;
+    private Theme  currentTheme  = Theme.HIGHWAY;
+    private boolean multiplayerMode = false;
+
+    // Scroll offset for road animation
+    private double roadOffset = 0;
+
+    // Players
+    private PlayerCar player1, player2;
+
+    // Difficulty (Dynamic Adjustment)
+    private int   difficultyLevel  = 1; // 1–5
+    private int   frameCount       = 0;
+    private int   spawnCooldown    = 0;
+    private int   pickupCooldown   = 0;
+
+    // Game timer
+    private int   gameSeconds      = 0;
+    private int   gameTimerTick    = 0;
+
+    // HoveredMenuItem for main menu
+    private int   hoveredItem      = -1;
+    private int   selectedMode     = 0; // 0=single, 1=multi
+    private int   selectedTheme    = 0;
+
+    // Particle effects
+    private final List<Particle> particles = new ArrayList<>();
+
+    // Fonts
+    private Font fontTitle, fontHUD, fontBtn, fontSmall, fontMono;
+
+    // Main game loop timer
+    private Timer gameTimer;
+
+    // Random
+    private final Random rng = new Random();
+
+    // ══════════════════════════════════════════════════════════
+    //  INNER CLASSES
+    // ══════════════════════════════════════════════════════════
+
+    static class ScoreEntry {
+        String name; int score; String theme;
+        ScoreEntry(String n, int s, String t) { name=n; score=s; theme=t; }
+    }
+
+    // ── FIX: powerUpUsed() added directly to PlayerCar ──────
+    static class PlayerCar {
+        double x, y;
+        double vx = 0, vy = 0;
+        int lane = 1; // 0,1,2 for 3 lanes
+        int score = 0;
+        int health = 100;
+        int nitroFuel = 100;
+        boolean shielded = false;
+        boolean boosted  = false;
+        int  shieldTimer = 0;
+        int  boostTimer  = 0;
+        int  oilSlickTimer = 0;
+        Color bodyColor, accentColor;
+        boolean isPlayer1;
+        int lapCount = 0;
+        int distanceTravelled = 0;
+        boolean alive = true;
+
+        // For split-screen rendering offset
+        int renderOffsetX = 0;
+
+        PlayerCar(double sx, double sy, Color body, Color accent, boolean p1) {
+            x=sx; y=sy; bodyColor=body; accentColor=accent; isPlayer1=p1;
+        }
+
+        Rectangle2D getBounds() { return new Rectangle2D.Double(x-18, y-32, 36, 64); }
+
+        /**
+         * FIX: Previously defined in a separate stub class (PlayerCarExtension).
+         * Moved here so it can be called as an instance method on PlayerCar.
+         * Used in applyMissile() to remove the MISSILE power-up after firing.
+         */
+        void powerUpUsed(PowerUpType type) {
+            // Intentionally a no-op here; the caller (applyMissile) removes
+            // the entry from the map directly via player1PowerUps.remove().
+            // This method exists to satisfy the call site at VelocityRivals.java:640.
+        }
+    }
+
+    static class AITrafficCar {
+        double x, y;
+        double speed;
+        int lane;
+        Color color;
+        int targetLane;
+        int laneChangeCooldown = 0;
+        boolean isAggressive;
+        // Greedy AI state
+        int   greedyTarget = -1; // target lane for overtake
+        boolean active = true;
+
+        AITrafficCar(double sx, double sy, double spd, int ln, Color col, boolean agg) {
+            x=sx; y=sy; speed=spd; lane=ln; targetLane=ln; color=col; isAggressive=agg;
+        }
+
+        Rectangle2D getBounds() { return new Rectangle2D.Double(x-15, y-28, 30, 56); }
+    }
+
+    static class PowerUpPickup {
+        double x, y;
+        PowerUpType type;
+        int lane;
+        int animTick = 0;
+        boolean collected = false;
+
+        PowerUpPickup(double sx, double sy, PowerUpType t, int ln) {
+            x=sx; y=sy; type=t; lane=ln;
+        }
+
+        Rectangle2D getBounds() { return new Rectangle2D.Double(x-16, y-16, 32, 32); }
+    }
+
+    static class Particle {
+        double x, y, vx, vy;
+        int life, maxLife;
+        Color color;
+        float size;
+
+        Particle(double sx, double sy, double pvx, double pvy, Color c, int life, float sz) {
+            x=sx; y=sy; vx=pvx; vy=pvy; color=c; this.life=life; maxLife=life; size=sz;
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════
+    //  GAME PANEL (Main rendering + logic surface)
+    // ══════════════════════════════════════════════════════════
+    class GamePanel extends JPanel {
+
+        GamePanel() {
+            setPreferredSize(new Dimension(W, H));
+            setBackground(Color.BLACK);
+            setFocusable(true);
+
+            addKeyListener(new KeyAdapter() {
+                final Set<Integer> held = new HashSet<>();
+
+                @Override public void keyPressed(KeyEvent e) {
+                    held.add(e.getKeyCode());
+                    handleKeyPress(e.getKeyCode(), held);
+                }
+                @Override public void keyReleased(KeyEvent e) {
+                    held.remove(e.getKeyCode());
+                }
+            });
+
+            addMouseListener(new MouseAdapter() {
+                @Override public void mouseClicked(MouseEvent e) {
+                    handleMouseClick(e.getX(), e.getY());
+                }
+            });
+
+            addMouseMotionListener(new MouseMotionAdapter() {
+                @Override public void mouseMoved(MouseEvent e) {
+                    handleMouseMove(e.getX(), e.getY());
+                }
+            });
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            super.paintComponent(g);
+            Graphics2D g2 = (Graphics2D) g;
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+
+            switch (currentScreen) {
+                case MAIN_MENU    -> drawMainMenu(g2);
+                case MODE_SELECT  -> drawModeSelect(g2);
+                case THEME_SELECT -> drawThemeSelect(g2);
+                case GAME_SINGLE  -> drawGame(g2, false);
+                case GAME_MULTI   -> drawGame(g2, true);
+                case PAUSE        -> { drawGame(g2, multiplayerMode); drawPause(g2); }
+                case LEADERBOARD  -> drawLeaderboard(g2);
+                case GAME_OVER    -> drawGameOver(g2);
+            }
+        }
+    }
+
+    GamePanel panel;
+
+    // ══════════════════════════════════════════════════════════
+    //  CONSTRUCTOR / INIT
+    // ══════════════════════════════════════════════════════════
+    public VelocityRivals() {
+        super("Velocity Rivals: Adaptive Racing System");
+        initFonts();
+        initLeaderboard();
+
+        panel = new GamePanel();
+        add(panel);
+        pack();
+        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setLocationRelativeTo(null);
+        setResizable(false);
+
+        // 60 FPS game loop
+        gameTimer = new Timer(16, e -> {
+            update();
+            panel.repaint();
+        });
+        gameTimer.start();
+
+        setVisible(true);
+        panel.requestFocusInWindow();
+    }
+
+    void initFonts() {
+        fontTitle = new Font("Impact",       Font.PLAIN, 72);
+        fontHUD   = new Font("Consolas",     Font.BOLD,  18);
+        fontBtn   = new Font("Arial Black",  Font.BOLD,  22);
+        fontSmall = new Font("Consolas",     Font.PLAIN, 13);
+        fontMono  = new Font("Courier New",  Font.BOLD,  14);
+    }
+
+    void initLeaderboard() {
+        // Seed with some demo scores using PriorityQueue
+        leaderboard.offer(new ScoreEntry("GHOST",    18500, "NEON HIGHWAY"));
+        leaderboard.offer(new ScoreEntry("NITRO",    14200, "DESERT HEAT"));
+        leaderboard.offer(new ScoreEntry("APEX",     22100, "MOUNTAIN PASS"));
+        leaderboard.offer(new ScoreEntry("BLAZE",    9800,  "NEON HIGHWAY"));
+        leaderboard.offer(new ScoreEntry("PHANTOM",  31000, "NEON HIGHWAY"));
+    }
+
+    void startGame() {
+        // Reset all DSA structures
+        activeCars.clear();
+        activePickups.clear();
+        particles.clear();
+        eventStack.clear();
+        player1PowerUps.clear();
+        player2PowerUps.clear();
+        trafficSpawnQueue.clear();
+
+        roadOffset     = 0;
+        frameCount     = 0;
+        difficultyLevel= 1;
+        gameSeconds    = 0;
+        gameTimerTick  = 0;
+        spawnCooldown  = 0;
+        pickupCooldown = 0;
+
+        // Initialize road grid ARRAY
+        for (int[] row : roadGrid) Arrays.fill(row, 0);
+
+        double roadLeft = W/2.0 - 180;
+
+        if (!multiplayerMode) {
+            player1 = new PlayerCar(roadLeft + 90 + 120, H - 160,
+                    new Color(0x00E5FF), new Color(0x0070FF), true);
+            player2 = null;
+        } else {
+            // Split screen: each player in their own half
+            player1 = new PlayerCar(280, H - 160,
+                    new Color(0x00E5FF), new Color(0x0070FF), true);
+            player1.renderOffsetX = 0;
+
+            player2 = new PlayerCar(W/2 + 280, H - 160,
+                    new Color(0xFF4757), new Color(0xFF8C00), false);
+            player2.renderOffsetX = W/2;
+        }
+
+        // Pre-fill traffic spawn QUEUE
+        for (int i = 0; i < 5; i++) {
+            scheduleTrafficCar();
+        }
+
+        currentScreen = multiplayerMode ? Screen.GAME_MULTI : Screen.GAME_SINGLE;
+        pushEvent("RACE STARTED on " + currentTheme.label);
+    }
+
+    // ── QUEUE: Schedule a traffic car spawn ─────────────────
+    void scheduleTrafficCar() {
+        int lane   = rng.nextInt(3);
+        double spd = 2.5 + rng.nextDouble() * 2.5 * (difficultyLevel * 0.4);
+        Color[] colors = { new Color(0xFF6B6B), new Color(0xF7DC6F), new Color(0x82E0AA),
+                new Color(0xF0B27A), new Color(0xAED6F1), new Color(0xD7BDE2) };
+        Color col = colors[rng.nextInt(colors.length)];
+        boolean agg = rng.nextFloat() < 0.3f * difficultyLevel / 5f;
+
+        double roadLeft = multiplayerMode ? 90 : W/2.0 - 180;
+        double laneX = roadLeft + 60 + lane * 120;
+
+        AITrafficCar car = new AITrafficCar(laneX, -80, spd, lane, col, agg);
+        trafficSpawnQueue.offer(car);    // ENQUEUE
+    }
+
+    // ── STACK: Push event to history ─────────────────────────
+    void pushEvent(String evt) {
+        if (eventStack.size() >= 20) eventStack.pollLast(); // maintain size
+        eventStack.push(evt);                                // PUSH
+    }
+
+    // ══════════════════════════════════════════════════════════
+    //  UPDATE (Game Logic)
+    // ══════════════════════════════════════════════════════════
+    void update() {
+        frameCount++;
+
+        boolean inGame = currentScreen == Screen.GAME_SINGLE ||
+                currentScreen == Screen.GAME_MULTI;
+        if (!inGame) return;
+
+        // Game timer
+        if (++gameTimerTick >= 60) { gameTimerTick = 0; gameSeconds++; }
+
+        // Dynamic difficulty adjustment every 30 seconds
+        if (gameSeconds > 0 && gameSeconds % 30 == 0 && gameTimerTick == 0) {
+            difficultyLevel = Math.min(5, difficultyLevel + 1);
+            pushEvent("DIFFICULTY UP → Level " + difficultyLevel);
+        }
+
+        // Road scroll speed based on theme
+        double baseScroll = 6.0 * currentTheme.speedMult;
+        if (player1 != null && player1.boosted) baseScroll *= 1.5;
+        roadOffset = (roadOffset + baseScroll) % 120;
+
+        // Update players
+        updatePlayer(player1);
+        if (player2 != null) updatePlayer(player2);
+
+        // Spawn from QUEUE
+        spawnCooldown--;
+        if (spawnCooldown <= 0) {
+            spawnCooldown = Math.max(30, 90 - difficultyLevel * 12);
+            if (!trafficSpawnQueue.isEmpty()) {
+                AITrafficCar car = trafficSpawnQueue.poll();  // DEQUEUE
+                activeCars.add(car);
+                scheduleTrafficCar(); // re-enqueue next one
+            }
+        }
+
+        // Update AI cars (Greedy Algorithm for lane decisions)
+        updateAICars();
+
+        // Spawn power-ups (more frequent at higher difficulty)
+        pickupCooldown--;
+        if (pickupCooldown <= 0) {
+            pickupCooldown = 180 - difficultyLevel * 20;
+            spawnPowerUp();
+        }
+
+        // Collision detection using ARRAY grid (spatial partitioning)
+        updateSpatialGrid();
+        checkCollisions();
+
+        // Update power-up timers via HASHMAP
+        tickPowerUps(player1, player1PowerUps);
+        if (player2 != null) tickPowerUps(player2, player2PowerUps);
+
+        // Update particles
+        particles.removeIf(p -> p.life <= 0);
+        for (Particle p : particles) { p.x+=p.vx; p.y+=p.vy; p.vy+=0.15; p.life--; }
+
+        // Distance / score
+        if (player1 != null && player1.alive) {
+            player1.distanceTravelled++;
+            if (player1.distanceTravelled % 10 == 0) player1.score += difficultyLevel;
+        }
+        if (player2 != null && player2.alive) {
+            player2.distanceTravelled++;
+            if (player2.distanceTravelled % 10 == 0) player2.score += difficultyLevel;
+        }
+
+        // Nitro refill
+        if (player1 != null && !player1.boosted && player1.nitroFuel < 100)
+            player1.nitroFuel = Math.min(100, player1.nitroFuel + 1);
+        if (player2 != null && !player2.boosted && player2.nitroFuel < 100)
+            player2.nitroFuel = Math.min(100, player2.nitroFuel + 1);
+
+        // Check game over
+        if (player1 != null && !player1.alive && (player2 == null || !player2.alive)) {
+            endGame();
+        }
+    }
+
+    void updatePlayer(PlayerCar p) {
+        if (p == null || !p.alive) return;
+
+        // Friction
+        double traction = currentTheme.tractionMult;
+        if (p.oilSlickTimer > 0) { traction *= 0.3; p.oilSlickTimer--; }
+        p.vx *= (0.75 * traction);
+        p.vy *= 0.90;
+
+        p.x += p.vx;
+        p.y += p.vy;
+
+        // Boundary clamping per mode
+        double minX, maxX;
+        if (!multiplayerMode) {
+            minX = W/2.0 - 160; maxX = W/2.0 + 160;
+        } else {
+            if (p.isPlayer1) { minX = 60;        maxX = W/2.0 - 60; }
+            else             { minX = W/2.0 + 60; maxX = W - 60;    }
+        }
+        double minY = 80, maxY = H - 80;
+        p.x = Math.max(minX, Math.min(maxX, p.x));
+        p.y = Math.max(minY, Math.min(maxY, p.y));
+
+        // Boost/shield timers
+        if (p.boostTimer  > 0) { p.boostTimer--;  if (p.boostTimer  == 0) p.boosted  = false; }
+        if (p.shieldTimer > 0) { p.shieldTimer--; if (p.shieldTimer == 0) p.shielded = false; }
+    }
+
+    // ── GREEDY ALGORITHM: AI Car Decision Making ─────────────
+    void updateAICars() {
+        Iterator<AITrafficCar> it = activeCars.iterator();
+        while (it.hasNext()) {
+            AITrafficCar car = it.next();
+            if (!car.active) { it.remove(); continue; }
+
+            // Move downward (toward player)
+            double scroll = 6.0 * currentTheme.speedMult;
+            car.y += scroll - car.speed * 0.8;
+
+            // Remove if off-screen
+            if (car.y > H + 100) { it.remove(); continue; }
+
+            // ── GREEDY: choose the lane that maximizes separation from player ──
+            if (car.laneChangeCooldown <= 0 && car.isAggressive) {
+                int bestLane = car.lane;
+                double bestScore = -1;
+                for (int l = 0; l < 3; l++) {
+                    final int laneCheck = l;
+
+                    double laneX = getLaneX(l, false);
+                    double p1Dist = (player1 != null) ? Math.abs(player1.x - laneX) : 999;
+                    double score = (car.isAggressive) ? (1.0 / (p1Dist + 1)) : p1Dist;
+
+                    long occupancy = activeCars.stream()
+                            .filter(c -> c != car && c.lane == laneCheck && Math.abs(c.y - car.y) < 80)
+                            .count();
+
+                    score -= occupancy * 50;
+
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestLane = l;
+                    }
+                }
+            } else {
+                car.laneChangeCooldown = Math.max(0, car.laneChangeCooldown - 1);
+            }
+
+            // Smoothly move toward target lane X
+            double targetX = getLaneX(car.lane, false);
+            car.x += (targetX - car.x) * 0.1;
+
+            // Exhaust particles
+            if (frameCount % 3 == 0) {
+                spawnExhaust(car.x, car.y - 28, car.color);
+            }
+        }
+    }
+
+    double getLaneX(int lane, boolean isP2) {
+        if (!multiplayerMode) {
+            return W/2.0 - 120 + lane * 120;
+        } else {
+            if (!isP2) return 110 + lane * 110;
+            else       return W/2.0 + 110 + lane * 110;
+        }
+    }
+
+    // ── ARRAY: Update spatial grid for broad-phase collision ──
+    void updateSpatialGrid() {
+        for (int[] row : roadGrid) Arrays.fill(row, 0);
+        for (AITrafficCar car : activeCars) {
+            int gx = (int)(car.x / (W / 16.0));
+            int gy = (int)(car.y / (H / 10.0));
+            if (gx >= 0 && gx < 16 && gy >= 0 && gy < 10) roadGrid[gx][gy] = 1;
+        }
+    }
+
+    void checkCollisions() {
+        checkPlayerAICollisions(player1, player1PowerUps);
+        if (player2 != null) checkPlayerAICollisions(player2, player2PowerUps);
+
+        checkPowerUpPickup(player1, player1PowerUps);
+        if (player2 != null) checkPowerUpPickup(player2, player2PowerUps);
+
+        if (player2 != null && player1 != null &&
+                player1.alive && player2.alive &&
+                player1PowerUps.containsKey(PowerUpType.MISSILE) &&
+                player1.getBounds().intersects(player2.getBounds())) {
+            applyMissile(player1, player2);
+        }
+    }
+
+    void checkPlayerAICollisions(PlayerCar p, Map<PowerUpType, Integer> pups) {
+        if (p == null || !p.alive) return;
+
+        int gx = (int)(p.x / (W / 16.0));
+        int gy = (int)(p.y / (H / 10.0));
+        boolean nearCar = (gx >= 0 && gx < 16 && gy >= 0 && gy < 10) && roadGrid[gx][gy] == 1;
+
+        if (!nearCar) return;
+
+        for (AITrafficCar car : activeCars) {
+            if (!car.active) continue;
+            if (p.getBounds().intersects(car.getBounds())) {
+                if (p.shielded) {
+                    car.active = false;
+                    pushEvent("SHIELD BLOCK!");
+                    spawnExplosion(car.x, car.y);
+                    p.score += 250;
+                } else {
+                    p.health -= 20;
+                    car.active = false;
+                    pushEvent("COLLISION! -20 HP");
+                    spawnExplosion(car.x, car.y);
+                    if (p.health <= 0) { p.alive = false; pushEvent("PLAYER ELIMINATED!"); }
+                }
+            }
+        }
+    }
+
+    void checkPowerUpPickup(PlayerCar p, Map<PowerUpType, Integer> pups) {
+        if (p == null || !p.alive) return;
+        for (PowerUpPickup pu : activePickups) {
+            if (pu.collected) continue;
+            if (p.getBounds().intersects(pu.getBounds())) {
+                pu.collected = true;
+                applyPowerUp(p, pups, pu.type);
+                p.score += 100;
+                pushEvent("POWER-UP: " + pu.type.name());
+                spawnPickupEffect(pu.x, pu.y, getPowerUpColor(pu.type));
+            }
+        }
+        activePickups.removeIf(pu -> pu.collected);
+    }
+
+    // ── HASHMAP: Power-up activation ─────────────────────────
+    void applyPowerUp(PlayerCar p, Map<PowerUpType, Integer> pups, PowerUpType type) {
+        switch (type) {
+            case BOOST     -> { pups.put(PowerUpType.BOOST, 180); p.boosted=true; p.boostTimer=180; p.nitroFuel=100; }
+            case SHIELD    -> { pups.put(PowerUpType.SHIELD, 300); p.shielded=true; p.shieldTimer=300; }
+            case MISSILE   -> pups.put(PowerUpType.MISSILE, 1);
+            case OIL_SLICK -> pups.put(PowerUpType.OIL_SLICK, 1);
+            case SWAP_POS  -> {
+                if (player2 != null && player1 != null) {
+                    double tx=player1.x, ty=player1.y;
+                    player1.x=player2.x; player1.y=player2.y;
+                    player2.x=tx;        player2.y=ty;
+                    pushEvent("POSITION SWAPPED!");
+                    spawnExplosion(p.x, p.y);
+                }
+            }
+        }
+    }
+
+    void applyMissile(PlayerCar attacker, PlayerCar target) {
+        if (!target.shielded) {
+            target.health -= 35;
+            pushEvent("MISSILE HIT! -35 HP");
+            spawnExplosion(target.x, target.y);
+            attacker.score += 500;
+            if (target.health <= 0) { target.alive = false; pushEvent("PLAYER ELIMINATED!"); }
+        } else {
+            pushEvent("MISSILE BLOCKED BY SHIELD!");
+        }
+        // FIX: call powerUpUsed on the instance (now a real method on PlayerCar)
+        attacker.powerUpUsed(PowerUpType.MISSILE);
+        player1PowerUps.remove(PowerUpType.MISSILE);
+    }
+
+    void tickPowerUps(PlayerCar p, Map<PowerUpType, Integer> pups) {
+        if (p == null) return;
+        pups.replaceAll((k, v) -> v - 1);
+        pups.entrySet().removeIf(e -> e.getValue() <= 0);
+    }
+
+    void spawnPowerUp() {
+        PowerUpType[] types = PowerUpType.values();
+        PowerUpType type = (multiplayerMode && rng.nextFloat() < 0.2f)
+                ? PowerUpType.SWAP_POS : types[rng.nextInt(types.length - 1)];
+        int lane = rng.nextInt(3);
+        double x = getLaneX(lane, rng.nextBoolean() && multiplayerMode);
+        activePickups.add(new PowerUpPickup(x, -50, type, lane));
+    }
+
+    void endGame() {
+        if (player1 != null)
+            leaderboard.offer(new ScoreEntry("PLAYER 1", player1.score, currentTheme.label));
+        if (player2 != null)
+            leaderboard.offer(new ScoreEntry("PLAYER 2", player2.score, currentTheme.label));
+
+        currentScreen = Screen.GAME_OVER;
+    }
+
+    void spawnExhaust(double x, double y, Color baseColor) {
+        for (int i = 0; i < 2; i++) {
+            double vx = (rng.nextDouble()-0.5)*1.5;
+            double vy = rng.nextDouble()*1.5 + 0.5;
+            Color c = baseColor.darker().darker();
+            particles.add(new Particle(x, y, vx, vy, c, 12, 3f));
+        }
+    }
+
+    void spawnExplosion(double x, double y) {
+        Color[] cols = { Color.ORANGE, Color.RED, Color.YELLOW, Color.WHITE };
+        for (int i = 0; i < 24; i++) {
+            double angle = rng.nextDouble() * Math.PI * 2;
+            double spd   = 1.5 + rng.nextDouble() * 4;
+            Color c = cols[rng.nextInt(cols.length)];
+            particles.add(new Particle(x, y, Math.cos(angle)*spd, Math.sin(angle)*spd, c, 30, 4f));
+        }
+    }
+
+    void spawnPickupEffect(double x, double y, Color c) {
+        for (int i = 0; i < 12; i++) {
+            double angle = rng.nextDouble() * Math.PI * 2;
+            double spd   = 1.0 + rng.nextDouble() * 2.5;
+            particles.add(new Particle(x, y, Math.cos(angle)*spd, Math.sin(angle)*spd, c, 25, 3f));
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════
+    //  INPUT HANDLING
+    // ══════════════════════════════════════════════════════════
+    final Set<Integer> keysHeld = new HashSet<>();
+
+    void handleKeyPress(int key, Set<Integer> held) {
+        keysHeld.addAll(held);
+
+        if (currentScreen == Screen.GAME_SINGLE || currentScreen == Screen.GAME_MULTI) {
+            if (player1 != null && player1.alive) {
+                if (key == KeyEvent.VK_A)      player1.vx -= 7 * currentTheme.tractionMult;
+                if (key == KeyEvent.VK_D)      player1.vx += 7 * currentTheme.tractionMult;
+                if (key == KeyEvent.VK_W)      player1.vy -= 5;
+                if (key == KeyEvent.VK_S)      player1.vy += 5;
+                if (key == KeyEvent.VK_SPACE && player1.nitroFuel >= 20) {
+                    player1.boosted = true; player1.boostTimer = 60;
+                    player1.nitroFuel -= 20;
+                    player1PowerUps.put(PowerUpType.BOOST, 60);
+                    pushEvent("P1 NITRO BOOST!");
+                }
+                if (key == KeyEvent.VK_Q) {
+                    usePowerUp(player1, player1PowerUps);
+                }
+            }
+            if (player2 != null && player2.alive) {
+                if (key == KeyEvent.VK_LEFT)  player2.vx -= 7 * currentTheme.tractionMult;
+                if (key == KeyEvent.VK_RIGHT) player2.vx += 7 * currentTheme.tractionMult;
+                if (key == KeyEvent.VK_UP)    player2.vy -= 5;
+                if (key == KeyEvent.VK_DOWN)  player2.vy += 5;
+                if (key == KeyEvent.VK_ENTER && player2.nitroFuel >= 20) {
+                    player2.boosted = true; player2.boostTimer = 60;
+                    player2.nitroFuel -= 20;
+                    pushEvent("P2 NITRO BOOST!");
+                }
+                if (key == KeyEvent.VK_SHIFT) {
+                    usePowerUp(player2, player2PowerUps);
+                }
+            }
+            if (key == KeyEvent.VK_ESCAPE) currentScreen = Screen.PAUSE;
+        } else if (currentScreen == Screen.PAUSE) {
+            if (key == KeyEvent.VK_ESCAPE || key == KeyEvent.VK_P)
+                currentScreen = multiplayerMode ? Screen.GAME_MULTI : Screen.GAME_SINGLE;
+            if (key == KeyEvent.VK_Q) { currentScreen = Screen.MAIN_MENU; }
+        }
+    }
+
+    void usePowerUp(PlayerCar p, Map<PowerUpType, Integer> pups) {
+        if (pups.containsKey(PowerUpType.MISSILE)) {
+            AITrafficCar target = activeCars.stream()
+                    .filter(c -> c.active)
+                    .min(Comparator.comparingDouble(c -> Math.hypot(c.x-p.x, c.y-p.y)))
+                    .orElse(null);
+            if (target != null) {
+                target.active = false;
+                spawnExplosion(target.x, target.y);
+                p.score += 300;
+                pups.remove(PowerUpType.MISSILE);
+                pushEvent("MISSILE FIRED!");
+            }
+        } else if (pups.containsKey(PowerUpType.OIL_SLICK)) {
+            pushEvent("OIL SLICK DEPLOYED!");
+            pups.remove(PowerUpType.OIL_SLICK);
+            spawnPickupEffect(p.x, p.y + 40, new Color(0x333333));
+        }
+    }
+
+    void handleMouseClick(int mx, int my) {
+        switch (currentScreen) {
+            case MAIN_MENU   -> handleMainMenuClick(mx, my);
+            case MODE_SELECT -> handleModeSelectClick(mx, my);
+            case THEME_SELECT-> handleThemeSelectClick(mx, my);
+            case GAME_OVER   -> handleGameOverClick(mx, my);
+            case LEADERBOARD -> { if (isInRect(mx,my, W/2-80, H-90, 160, 50)) currentScreen = Screen.MAIN_MENU; }
+            case PAUSE       -> handlePauseClick(mx, my);
+        }
+    }
+
+    void handleMouseMove(int mx, int my) {
+        hoveredItem = -1;
+        if (currentScreen == Screen.MAIN_MENU) {
+            int[] ys = { H/2-10, H/2+60, H/2+130 };
+            for (int i = 0; i < ys.length; i++) {
+                if (isInRect(mx, my, W/2-130, ys[i], 260, 50)) { hoveredItem = i; break; }
+            }
+        }
+    }
+
+    void handleMainMenuClick(int mx, int my) {
+        int[] ys = { H/2-10, H/2+60, H/2+130 };
+        if (isInRect(mx, my, W/2-130, ys[0], 260, 50)) currentScreen = Screen.MODE_SELECT;
+        if (isInRect(mx, my, W/2-130, ys[1], 260, 50)) currentScreen = Screen.LEADERBOARD;
+        if (isInRect(mx, my, W/2-130, ys[2], 260, 50)) System.exit(0);
+    }
+
+    void handleModeSelectClick(int mx, int my) {
+        if (isInRect(mx, my, W/2-280, H/2-20, 240, 120)) { selectedMode=0; multiplayerMode=false; currentScreen=Screen.THEME_SELECT; }
+        if (isInRect(mx, my, W/2+40,  H/2-20, 240, 120)) { selectedMode=1; multiplayerMode=true;  currentScreen=Screen.THEME_SELECT; }
+        if (isInRect(mx, my, 30, H-70, 120, 44)) currentScreen = Screen.MAIN_MENU;
+    }
+
+    void handleThemeSelectClick(int mx, int my) {
+        Theme[] themes = Theme.values();
+        for (int i = 0; i < themes.length; i++) {
+            int x = W/2 - 420 + i*300;
+            if (isInRect(mx, my, x, H/2-80, 240, 200)) {
+                selectedTheme = i;
+                currentTheme = themes[i];
+                startGame();
+                return;
+            }
+        }
+        if (isInRect(mx, my, 30, H-70, 120, 44)) currentScreen = Screen.MODE_SELECT;
+    }
+
+    void handleGameOverClick(int mx, int my) {
+        if (isInRect(mx, my, W/2-160, H/2+120, 140, 50)) startGame();
+        if (isInRect(mx, my, W/2+20,  H/2+120, 140, 50)) currentScreen = Screen.MAIN_MENU;
+    }
+
+    void handlePauseClick(int mx, int my) {
+        if (isInRect(mx, my, W/2-100, H/2+20,  200, 50))
+            currentScreen = multiplayerMode ? Screen.GAME_MULTI : Screen.GAME_SINGLE;
+        if (isInRect(mx, my, W/2-100, H/2+90,  200, 50)) currentScreen = Screen.MAIN_MENU;
+    }
+
+    boolean isInRect(int mx, int my, int x, int y, int w, int h) {
+        return mx>=x && mx<=x+w && my>=y && my<=y+h;
+    }
+
+    // ══════════════════════════════════════════════════════════
+    //  RENDERING
+    // ══════════════════════════════════════════════════════════
+
+    void drawMainMenu(Graphics2D g) {
+        drawAnimatedBG(g, new Color(0x0A0A1A), new Color(0x1A1A3A));
+
+        for (int glow = 8; glow >= 0; glow--) {
+            float alpha = 0.04f * glow;
+            g.setColor(new Color(0f, 0.9f, 1f, alpha));
+            g.setFont(fontTitle.deriveFont((float)(72 + glow * 2)));
+            FontMetrics fm = g.getFontMetrics();
+            g.drawString("VELOCITY RIVALS", (W - fm.stringWidth("VELOCITY RIVALS"))/2 - glow, H/2 - 180 + glow);
+        }
+        g.setColor(new Color(0x00E5FF));
+        g.setFont(fontTitle);
+        drawCenteredString(g, "VELOCITY RIVALS", W/2, H/2 - 180);
+
+        g.setColor(new Color(0xFF8C00));
+        g.setFont(fontBtn.deriveFont(16f));
+        drawCenteredString(g, "ADAPTIVE RACING SYSTEM", W/2, H/2 - 120);
+
+        drawDSABadge(g);
+
+        String[] btns = {"▶  START RACE", "★  LEADERBOARD", "×  EXIT"};
+        Color[] btnColors = { new Color(0x00E5FF), new Color(0xFFD700), new Color(0xFF4757) };
+        int[] ys = { H/2-10, H/2+60, H/2+130 };
+
+        for (int i = 0; i < btns.length; i++) {
+            boolean hovered = (hoveredItem == i);
+            drawMenuButton(g, W/2, ys[i], 260, 50, btns[i], btnColors[i], hovered);
+        }
+
+        g.setFont(fontSmall);
+        g.setColor(new Color(255,255,255,80));
+        drawCenteredString(g, "Powered by Java Swing + DSA  |  60 FPS", W/2, H-20);
+    }
+
+    void drawDSABadge(Graphics2D g) {
+        int bx = 30, by = H - 200;
+        g.setColor(new Color(255,255,255,15));
+        g.fillRoundRect(bx, by, 200, 160, 12, 12);
+        g.setColor(new Color(0, 229, 255, 120));
+        g.setFont(fontSmall.deriveFont(Font.BOLD));
+        g.drawString("DSA CORE", bx+10, by+22);
+        g.setFont(fontSmall.deriveFont(11f));
+        g.setColor(new Color(255,255,255,160));
+        String[] dsaItems = {"Array  -> Spatial Grid","Queue  -> Traffic Spawn","Stack  -> Event History",
+                "HashMap-> Power-ups","PQueue -> Leaderboard","Greedy -> AI Decisions"};
+        for (int i = 0; i < dsaItems.length; i++)
+            g.drawString(dsaItems[i], bx+10, by+44 + i*18);
+    }
+
+    void drawAnimatedBG(Graphics2D g, Color top, Color bottom) {
+        GradientPaint gp = new GradientPaint(0,0,top, 0,H,bottom);
+        g.setPaint(gp);
+        g.fillRect(0,0,W,H);
+
+        g.setColor(new Color(255,255,255,12));
+        g.setStroke(new BasicStroke(1));
+        int gridSize = 60;
+        int offset   = (int)(frameCount * 0.5) % gridSize;
+        for (int x = 0; x <= W; x += gridSize) g.drawLine(x, 0, x, H);
+        for (int y = -gridSize; y <= H; y += gridSize) g.drawLine(0, y+offset, W, y+offset);
+
+        rng.setSeed(42);
+        for (int i = 0; i < 60; i++) {
+            int sx = rng.nextInt(W), sy = rng.nextInt(H);
+            float flicker = (float)(0.5 + 0.5 * Math.sin(frameCount * 0.05 + i));
+            g.setColor(new Color(1f,1f,1f, 0.3f + 0.4f * flicker));
+            g.fillOval(sx, sy, 2, 2);
+        }
+        rng.setSeed(System.currentTimeMillis());
+    }
+
+    void drawMenuButton(Graphics2D g, int cx, int y, int w, int h, String text, Color col, boolean hovered) {
+        int x = cx - w/2;
+        if (hovered) {
+            g.setColor(new Color(col.getRed(), col.getGreen(), col.getBlue(), 60));
+            g.fillRoundRect(x-4, y-4, w+8, h+8, 10, 10);
+        }
+        g.setColor(new Color(col.getRed(), col.getGreen(), col.getBlue(), 40));
+        g.fillRoundRect(x, y, w, h, 8, 8);
+        g.setColor(hovered ? col : col.darker());
+        g.setStroke(new BasicStroke(hovered ? 2f : 1f));
+        g.drawRoundRect(x, y, w, h, 8, 8);
+        g.setFont(fontBtn.deriveFont(19f));
+        g.setColor(hovered ? Color.WHITE : col);
+        drawCenteredString(g, text, cx, y + h/2 + 7);
+    }
+
+    void drawModeSelect(Graphics2D g) {
+        drawAnimatedBG(g, new Color(0x0A0A1A), new Color(0x1A1A3A));
+        g.setColor(new Color(0x00E5FF));
+        g.setFont(fontTitle.deriveFont(48f));
+        drawCenteredString(g, "SELECT MODE", W/2, 120);
+
+        drawModeCard(g, W/2-280, H/2-60, 240, 160,
+                "SINGLE PLAYER", "Traffic AI * Dynamic Difficulty\nGreedy Algorithm * Score Attack",
+                new Color(0x00E5FF), 0);
+
+        drawModeCard(g, W/2+40, H/2-60, 240, 160,
+                "MULTIPLAYER", "Split Screen * Combat Mode\nPosition Swap * Power-ups",
+                new Color(0xFF4757), 1);
+
+        drawBackButton(g);
+    }
+
+    void drawModeCard(Graphics2D g, int x, int y, int w, int h, String title, String desc, Color col, int idx) {
+        g.setColor(new Color(col.getRed(), col.getGreen(), col.getBlue(), 30));
+        g.fillRoundRect(x, y, w, h, 12, 12);
+        g.setColor(col);
+        g.setStroke(new BasicStroke(2f));
+        g.drawRoundRect(x, y, w, h, 12, 12);
+        g.setFont(fontBtn.deriveFont(18f));
+        g.setColor(col);
+        drawCenteredString(g, title, x+w/2, y+36);
+        g.setFont(fontSmall);
+        g.setColor(Color.LIGHT_GRAY);
+        String[] lines = desc.split("\n");
+        for (int i = 0; i < lines.length; i++)
+            drawCenteredString(g, lines[i], x+w/2, y+70 + i*22);
+
+        g.setFont(new Font("Dialog", Font.BOLD, 28));
+        drawCenteredString(g, idx==0 ? "P1" : "VS", x+w/2, y+140);
+    }
+
+    void drawThemeSelect(Graphics2D g) {
+        drawAnimatedBG(g, new Color(0x0A0A1A), new Color(0x1A1A3A));
+        g.setColor(new Color(0x00E5FF));
+        g.setFont(fontTitle.deriveFont(48f));
+        drawCenteredString(g, "CHOOSE THEME", W/2, 120);
+
+        Theme[] themes = Theme.values();
+        Color[] themeAccents = { new Color(0xE8A020), new Color(0x4EA8DE), new Color(0x00E5FF) };
+        String[] themeDescs = {
+                "Hot sand, low traction\nSpeed: HIGH\nTraction: LOW",
+                "Alpine roads, steady\nSpeed: MEDIUM\nTraction: HIGH",
+                "City speedway, max speed\nSpeed: MAX\nTraction: NORMAL"
+        };
+
+        for (int i = 0; i < themes.length; i++) {
+            int x = W/2 - 420 + i * 300;
+            boolean sel = (selectedTheme == i);
+            Color acc = themeAccents[i];
+
+            g.setColor(themes[i].bgColor);
+            g.fillRoundRect(x, H/2-80, 240, 200, 14, 14);
+
+            drawMiniRoad(g, x+20, H/2-50, 200, 120, themes[i]);
+
+            g.setColor(sel ? acc : acc.darker());
+            g.setStroke(new BasicStroke(sel ? 3f : 1.5f));
+            g.drawRoundRect(x, H/2-80, 240, 200, 14, 14);
+
+            g.setFont(fontBtn.deriveFont(16f));
+            g.setColor(acc);
+            drawCenteredString(g, themes[i].label, x+120, H/2+140);
+
+            g.setFont(fontSmall);
+            g.setColor(Color.LIGHT_GRAY);
+            String[] lines = themeDescs[i].split("\n");
+            for (int l=0; l<lines.length; l++)
+                drawCenteredString(g, lines[l], x+120, H/2+165+l*17);
+        }
+
+        g.setFont(fontSmall);
+        g.setColor(new Color(255,255,255,140));
+        drawCenteredString(g, "Click a theme to begin racing!", W/2, H-110);
+        drawBackButton(g);
+    }
+
+    void drawMiniRoad(Graphics2D g, int x, int y, int w, int h, Theme theme) {
+        g.setColor(theme.roadColor);
+        g.fillRect(x, y, w, h);
+        int laneW = w / 3;
+        int lineOffset = (int)(roadOffset) % 20;
+        g.setColor(theme.laneColor);
+        for (int lane = 1; lane < 3; lane++) {
+            int lx = x + lane * laneW;
+            for (int ly = y - lineOffset; ly < y+h; ly += 20)
+                g.fillRect(lx-1, ly, 2, 10);
+        }
+    }
+
+    void drawGame(Graphics2D g, boolean split) {
+        if (!split) {
+            drawGameHalf(g, 0, W, H, player1, player1PowerUps, false);
+        } else {
+            Shape oldClip = g.getClip();
+            g.setClip(0, 0, W/2, H);
+            drawGameHalf(g, 0, W/2, H, player1, player1PowerUps, false);
+            g.setClip(oldClip);
+
+            g.setClip(W/2, 0, W/2, H);
+            drawGameHalf(g, W/2, W/2, H, player2, player2PowerUps, true);
+            g.setClip(oldClip);
+
+            g.setColor(Color.BLACK);
+            g.fillRect(W/2-2, 0, 4, H);
+            g.setColor(new Color(0x00E5FF));
+            g.setStroke(new BasicStroke(2));
+            g.drawLine(W/2, 0, W/2, H);
+        }
+
+        drawParticles(g);
+        drawHUD(g, split);
+    }
+
+    void drawGameHalf(Graphics2D g, int offX, int viewW, int viewH, PlayerCar p,
+                      Map<PowerUpType, Integer> pups, boolean isP2) {
+        GradientPaint sky = new GradientPaint(offX, 0, currentTheme.bgColor,
+                offX, viewH*0.5f, currentTheme.bgColor.brighter());
+        g.setPaint(sky);
+        g.fillRect(offX, 0, viewW, viewH);
+
+        drawEnvironmentBG(g, offX, viewW, viewH);
+        drawRoad(g, offX, viewW, viewH);
+
+        for (PowerUpPickup pu : activePickups) {
+            if (!pu.collected) {
+                pu.animTick++;
+                drawPowerUpPickup(g, pu, offX, viewW);
+            }
+        }
+
+        for (AITrafficCar car : activeCars) {
+            if (car.active) drawAICar(g, car, offX, viewW);
+        }
+
+        if (p != null && p.alive) drawPlayerCar(g, p, offX);
+
+        if (p != null && p.health < 30) {
+            float alpha = (float)(0.3 * Math.sin(frameCount * 0.2) + 0.3);
+            g.setColor(new Color(1f, 0f, 0f, alpha));
+            g.fillRect(offX, 0, viewW, viewH);
+        }
+    }
+
+    void drawEnvironmentBG(Graphics2D g, int offX, int viewW, int viewH) {
+        switch (currentTheme) {
+            case DESERT -> {
+                g.setColor(new Color(0xD2691E));
+                int dunOffset = (int)(frameCount * 0.3) % 300;
+                for (int i = -1; i < 3; i++) {
+                    int dx = offX + i*300 - dunOffset;
+                    int[] xs = {dx, dx+150, dx+300};
+                    int[] ys = {(int)(viewH*0.45), (int)(viewH*0.3), (int)(viewH*0.45)};
+                    g.fillPolygon(xs, ys, 3);
+                }
+                g.setColor(new Color(0xFFD700));
+                g.fillOval(offX + viewW-100, 20, 60, 60);
+                g.setColor(new Color(255,200,100,30));
+                for (int i = 0; i < 3; i++) {
+                    int lx = offX + 20 + i*40;
+                    g.setStroke(new BasicStroke(2));
+                    g.drawLine(lx, (int)(viewH*0.4), lx+10, (int)(viewH*0.5));
+                }
+            }
+            case MOUNTAIN -> {
+                g.setColor(new Color(0x708090));
+                int mOff = (int)(frameCount * 0.15) % 400;
+                for (int i = -1; i < 3; i++) {
+                    int mx = offX + i*400 - mOff;
+                    int[] xs = {mx, mx+200, mx+400};
+                    int[] ys = {(int)(viewH*0.5), (int)(viewH*0.15), (int)(viewH*0.5)};
+                    g.fillPolygon(xs, ys, 3);
+                }
+                g.setColor(Color.WHITE);
+                for (int i = -1; i < 3; i++) {
+                    int mx = offX + i*400 - mOff;
+                    int[] xs = {mx+160, mx+200, mx+240};
+                    int[] ys = {(int)(viewH*0.25), (int)(viewH*0.15), (int)(viewH*0.25)};
+                    g.fillPolygon(xs, ys, 3);
+                }
+            }
+            case HIGHWAY -> {
+                g.setColor(new Color(0x1A1A2E));
+                int bOff = (int)(frameCount * 0.2) % 200;
+                for (int i = -1; i < 8; i++) {
+                    int bx = offX + i*200 - bOff + (i*37)%80;
+                    int bh = 60 + (i*43)%100;
+                    g.fillRect(bx, (int)(viewH*0.45) - bh, 50 + (i*17)%40, bh);
+                }
+                Color[] neons = { new Color(255,0,255), new Color(0,255,255), new Color(255,136,0) };
+                for (int i = 0; i < 12; i++) {
+                    int lx = offX + (i*173+frameCount)%(viewW);
+                    int ly = (int)(viewH * 0.2 + (i*47)%((int)(viewH*0.25)));
+                    float flicker = (float)(0.5+0.5*Math.sin(frameCount*0.1+i*1.3));
+                    Color nc = neons[i%3];
+                    g.setColor(new Color(nc.getRed(), nc.getGreen(), nc.getBlue(), (int)(120*flicker)));
+                    g.fillRect(lx, ly, 4, 10);
+                }
+            }
+        }
+    }
+
+    void drawRoad(Graphics2D g, int offX, int viewW, int viewH) {
+        int roadW = 360;
+        int roadX = offX + viewW/2 - roadW/2;
+
+        g.setColor(currentTheme.roadColor);
+        g.fillRect(roadX, (int)(viewH*0.45), roadW, viewH);
+
+        g.setColor(Color.WHITE);
+        g.setStroke(new BasicStroke(3));
+        g.drawLine(roadX, (int)(viewH*0.45), roadX, viewH);
+        g.drawLine(roadX+roadW, (int)(viewH*0.45), roadX+roadW, viewH);
+
+        g.setStroke(new BasicStroke(2, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER,
+                10, new float[]{20, 15}, (float)roadOffset));
+        g.setColor(currentTheme.laneColor);
+        for (int lane = 1; lane < 3; lane++) {
+            int lx = roadX + lane * (roadW/3);
+            g.drawLine(lx, (int)(viewH*0.45), lx, viewH);
+        }
+        g.setStroke(new BasicStroke(1));
+
+        int[] xPts = { roadX, roadX+roadW, offX+viewW/2+60, offX+viewW/2-60 };
+        int[] yPts = { (int)(viewH*0.45), (int)(viewH*0.45), (int)(viewH*0.35), (int)(viewH*0.35) };
+        g.setColor(currentTheme.roadColor.darker());
+        g.fillPolygon(xPts, yPts, 4);
+
+        g.setColor(currentTheme.bgColor.darker());
+        g.fillRect(offX, (int)(viewH*0.35), roadX-offX, viewH);
+        g.fillRect(roadX+roadW, (int)(viewH*0.35), offX+viewW-(roadX+roadW), viewH);
+    }
+
+    void drawAICar(Graphics2D g, AITrafficCar car, int offX, int viewW) {
+        int cx = (int)car.x;
+        int cy = (int)car.y;
+        g.setColor(new Color(0,0,0,60));
+        g.fillOval(cx-18, cy+20, 36, 14);
+        drawCarShape(g, cx, cy, car.color, car.color.darker(), false, false, car.isAggressive);
+    }
+
+    void drawPlayerCar(Graphics2D g, PlayerCar p, int offX) {
+        int cx = (int)p.x;
+        int cy = (int)p.y;
+
+        if (p.shielded) {
+            float pulse = (float)(0.6 + 0.4 * Math.sin(frameCount * 0.15));
+            g.setColor(new Color(0f, 0.9f, 1f, 0.3f * pulse));
+            g.fillOval(cx-30, cy-44, 60, 80);
+            g.setColor(new Color(0f, 0.9f, 1f, 0.8f));
+            g.setStroke(new BasicStroke(2));
+            g.drawOval(cx-30, cy-44, 60, 80);
+            g.setStroke(new BasicStroke(1));
+        }
+
+        if (p.boosted && frameCount % 2 == 0) {
+            g.setColor(new Color(255, 140, 0, 180));
+            int fh = 15 + rng.nextInt(15);
+            g.fillPolygon(new int[]{cx-8, cx+8, cx}, new int[]{cy+32, cy+32, cy+32+fh}, 3);
+            g.setColor(new Color(255, 255, 0, 120));
+            g.fillPolygon(new int[]{cx-5, cx+5, cx}, new int[]{cy+32, cy+32, cy+32+fh-5}, 3);
+        }
+
+        g.setColor(new Color(0,0,0,80));
+        g.fillOval(cx-20, cy+22, 40, 16);
+        drawCarShape(g, cx, cy, p.bodyColor, p.accentColor, true, p.boosted, false);
+        drawNitroBar(g, cx, cy - 50, p.nitroFuel, p.isPlayer1 ? new Color(0x00E5FF) : new Color(0xFF4757));
+    }
+
+    void drawCarShape(Graphics2D g, int cx, int cy, Color body, Color accent,
+                      boolean isPlayer, boolean boosted, boolean aggro) {
+        g.setColor(Color.DARK_GRAY);
+        g.fillRoundRect(cx-21, cy-24, 10, 18, 3, 3);
+        g.fillRoundRect(cx+11, cy-24, 10, 18, 3, 3);
+        g.fillRoundRect(cx-21, cy+8,  10, 18, 3, 3);
+        g.fillRoundRect(cx+11, cy+8,  10, 18, 3, 3);
+        g.setColor(Color.GRAY);
+        g.fillOval(cx-19, cy-22, 6, 6);
+        g.fillOval(cx+13, cy-22, 6, 6);
+        g.fillOval(cx-19, cy+10, 6, 6);
+        g.fillOval(cx+13, cy+10, 6, 6);
+
+        g.setColor(body);
+        g.fillRoundRect(cx-16, cy-32, 32, 64, 8, 8);
+        g.setColor(accent);
+        g.fillRect(cx-16, cy-14, 32, 4);
+        g.setColor(body.brighter());
+        g.fillRoundRect(cx-12, cy-32, 24, 20, 6, 6);
+        g.setColor(new Color(180, 220, 255, 180));
+        g.fillRoundRect(cx-10, cy-28, 20, 14, 4, 4);
+        g.setColor(boosted ? Color.YELLOW : Color.WHITE);
+        g.fillOval(cx-14, cy-36, 8, 6);
+        g.fillOval(cx+6,  cy-36, 8, 6);
+        g.setColor(new Color(0xFF2222));
+        g.fillOval(cx-13, cy+26, 7, 5);
+        g.fillOval(cx+6,  cy+26, 7, 5);
+
+        if (aggro) {
+            g.setColor(new Color(255, 68, 68, 180));
+            g.setStroke(new BasicStroke(2));
+            g.drawRoundRect(cx-16, cy-32, 32, 64, 8, 8);
+            g.setStroke(new BasicStroke(1));
+        }
+    }
+
+    void drawNitroBar(Graphics2D g, int cx, int cy, int fuel, Color col) {
+        int bw = 36, bh = 5;
+        g.setColor(new Color(0,0,0,120));
+        g.fillRect(cx-bw/2, cy, bw, bh);
+        g.setColor(col);
+        g.fillRect(cx-bw/2, cy, (int)(bw * fuel/100.0), bh);
+        g.setColor(col.darker());
+        g.drawRect(cx-bw/2, cy, bw, bh);
+    }
+
+    void drawPowerUpPickup(Graphics2D g, PowerUpPickup pu, int offX, int viewW) {
+        pu.y += 6 * currentTheme.speedMult;
+        if (pu.y > H + 50) pu.collected = true;
+
+        int px = (int)pu.x, py = (int)pu.y;
+        Color col = getPowerUpColor(pu.type);
+        float pulse = (float)(0.7 + 0.3 * Math.sin(pu.animTick * 0.12));
+
+        g.setColor(new Color(col.getRed(), col.getGreen(), col.getBlue(), (int)(60*pulse)));
+        g.fillOval(px-20, py-20, 40, 40);
+        g.setColor(new Color(col.getRed(), col.getGreen(), col.getBlue(), (int)(200*pulse)));
+        g.fillRoundRect(px-14, py-14, 28, 28, 6, 6);
+        g.setColor(Color.WHITE);
+        g.setStroke(new BasicStroke(2));
+        g.drawRoundRect(px-14, py-14, 28, 28, 6, 6);
+        g.setStroke(new BasicStroke(1));
+
+        g.setFont(fontSmall.deriveFont(11f));
+        g.setColor(Color.WHITE);
+        String icon = getPowerUpLabel(pu.type);
+        drawCenteredString(g, icon, px, py+4);
+    }
+
+    Color getPowerUpColor(PowerUpType t) {
+        return switch (t) {
+            case BOOST     -> new Color(0xFF8C00);
+            case SHIELD    -> new Color(0x00BFFF);
+            case MISSILE   -> new Color(0xFF2222);
+            case OIL_SLICK -> new Color(0x333333);
+            case SWAP_POS  -> new Color(0xFF00FF);
+        };
+    }
+
+    // FIX: replaced emoji icons with plain ASCII labels to avoid font rendering issues
+    String getPowerUpLabel(PowerUpType t) {
+        return switch (t) {
+            case BOOST     -> "NOS";
+            case SHIELD    -> "SHD";
+            case MISSILE   -> "MSL";
+            case OIL_SLICK -> "OIL";
+            case SWAP_POS  -> "SWP";
+        };
+    }
+
+    String getPowerUpIcon(PowerUpType t) {
+        return getPowerUpLabel(t);
+    }
+
+    void drawParticles(Graphics2D g) {
+        for (Particle p : particles) {
+            float alpha = (float)p.life / p.maxLife;
+            g.setColor(new Color(p.color.getRed(), p.color.getGreen(), p.color.getBlue(), (int)(255*alpha)));
+            int sz = (int)(p.size * alpha);
+            if (sz < 1) sz = 1;
+            g.fillOval((int)p.x - sz/2, (int)p.y - sz/2, sz, sz);
+        }
+    }
+
+    void drawHUD(Graphics2D g, boolean split) {
+        if (!split) {
+            drawPlayerHUD(g, 0, player1, player1PowerUps, "PLAYER 1");
+        } else {
+            drawPlayerHUD(g, 0,   player1, player1PowerUps, "PLAYER 1");
+            drawPlayerHUD(g, W/2, player2, player2PowerUps, "PLAYER 2");
+        }
+
+        g.setFont(fontHUD);
+        g.setColor(new Color(0x00E5FF));
+        drawCenteredString(g, currentTheme.label + "  |  " + formatTime(gameSeconds) + "  |  LV" + difficultyLevel, W/2, 22);
+
+        drawEventLog(g);
+    }
+
+    void drawPlayerHUD(Graphics2D g, int offX, PlayerCar p, Map<PowerUpType, Integer> pups, String label) {
+        if (p == null) return;
+
+        int panelX = offX + 10, panelY = 30;
+        int panelW = 200, panelH = 100;
+
+        g.setColor(new Color(0,0,0,140));
+        g.fillRoundRect(panelX, panelY, panelW, panelH, 10, 10);
+        g.setColor(p.isPlayer1 ? new Color(0x00E5FF) : new Color(0xFF4757));
+        g.setStroke(new BasicStroke(1.5f));
+        g.drawRoundRect(panelX, panelY, panelW, panelH, 10, 10);
+        g.setStroke(new BasicStroke(1));
+
+        g.setFont(fontSmall.deriveFont(Font.BOLD, 12f));
+        g.setColor(p.isPlayer1 ? new Color(0x00E5FF) : new Color(0xFF4757));
+        g.drawString(label, panelX+8, panelY+16);
+
+        g.setFont(fontHUD.deriveFont(20f));
+        g.setColor(Color.WHITE);
+        g.drawString(String.format("%06d", p.score), panelX+8, panelY+40);
+
+        drawBar(g, panelX+8, panelY+48, 120, 10, p.health, 100, new Color(0x2ECC71), new Color(0xE74C3C));
+        g.setFont(fontSmall.deriveFont(10f));
+        g.setColor(Color.WHITE);
+        g.drawString("HP " + p.health, panelX+132, panelY+57);
+
+        drawBar(g, panelX+8, panelY+64, 120, 8, p.nitroFuel, 100, new Color(0xFF8C00), new Color(0x555555));
+        g.drawString("N2 " + p.nitroFuel, panelX+132, panelY+72);
+
+        int ix = panelX + 8;
+        for (Map.Entry<PowerUpType, Integer> entry : pups.entrySet()) {
+            Color col = getPowerUpColor(entry.getKey());
+            g.setColor(new Color(col.getRed(), col.getGreen(), col.getBlue(), 180));
+            g.fillRoundRect(ix, panelY+80, 28, 14, 4, 4);
+            g.setFont(fontSmall.deriveFont(8f));
+            g.setColor(Color.WHITE);
+            g.drawString(getPowerUpLabel(entry.getKey()), ix+2, panelY+91);
+            ix += 32;
+        }
+
+        if (!p.alive) {
+            g.setFont(fontBtn.deriveFont(16f));
+            g.setColor(new Color(0xFF4757));
+            drawCenteredString(g, "ELIMINATED", offX + (multiplayerMode ? W/4 : W/2), H/2);
+        }
+    }
+
+    void drawBar(Graphics2D g, int x, int y, int w, int h, int val, int max, Color full, Color empty) {
+        g.setColor(new Color(0,0,0,100));
+        g.fillRect(x, y, w, h);
+        double ratio = Math.max(0, Math.min(1, (double)val/max));
+        Color barCol = ratio > 0.5 ? full : (ratio > 0.25 ? new Color(0xF39C12) : empty);
+        g.setColor(barCol);
+        g.fillRect(x, y, (int)(w*ratio), h);
+        g.setColor(Color.GRAY);
+        g.drawRect(x, y, w, h);
+    }
+
+    void drawEventLog(Graphics2D g) {
+        int ex = W - 230, ey = H - 100;
+        g.setColor(new Color(0,0,0,100));
+        g.fillRoundRect(ex, ey, 220, 90, 8, 8);
+        g.setFont(fontSmall.deriveFont(11f));
+        int i = 0;
+        for (String evt : eventStack) {
+            if (i >= 5) break;
+            float alpha = 1f - i * 0.18f;
+            g.setColor(new Color(1f, 1f, 0.8f, alpha));
+            g.drawString(evt, ex+6, ey+16+i*16);
+            i++;
+        }
+    }
+
+    void drawPause(Graphics2D g) {
+        g.setColor(new Color(0,0,0,160));
+        g.fillRect(0,0,W,H);
+        g.setColor(new Color(0x00E5FF));
+        g.setFont(fontTitle.deriveFont(54f));
+        drawCenteredString(g, "PAUSED", W/2, H/2-60);
+        drawMenuButton(g, W/2, H/2+20, 200, 50, "RESUME", new Color(0x00E5FF), false);
+        drawMenuButton(g, W/2, H/2+90, 200, 50, "MAIN MENU", new Color(0xFF8C00), false);
+        g.setFont(fontSmall);
+        g.setColor(Color.GRAY);
+        drawCenteredString(g, "ESC to resume", W/2, H/2+160);
+    }
+
+    void drawLeaderboard(Graphics2D g) {
+        drawAnimatedBG(g, new Color(0x0A0A1A), new Color(0x1A1A2A));
+        g.setColor(new Color(0xFFD700));
+        g.setFont(fontTitle.deriveFont(48f));
+        drawCenteredString(g, "LEADERBOARD", W/2, 100);
+
+        List<ScoreEntry> sorted = new ArrayList<>(leaderboard);
+        sorted.sort((a,b) -> b.score - a.score);
+
+        Color[] rankColors = { new Color(0xFFD700), new Color(0xC0C0C0), new Color(0xCD7F32) };
+        String[] medals = { "#1", "#2", "#3" };
+
+        int rowH = 50;
+        int startY = 160;
+        for (int i = 0; i < Math.min(sorted.size(), 8); i++) {
+            ScoreEntry e = sorted.get(i);
+            int ry = startY + i*rowH;
+
+            boolean alt = i%2==0;
+            g.setColor(new Color(255,255,255, alt ? 12 : 6));
+            g.fillRoundRect(W/2-350, ry, 700, rowH-4, 8, 8);
+
+            Color rc = i < 3 ? rankColors[i] : Color.GRAY;
+            g.setFont(fontHUD.deriveFont(20f));
+            g.setColor(rc);
+            String rankStr = i < 3 ? medals[i] : "#" + (i+1);
+            g.drawString(rankStr, W/2-330, ry+30);
+
+            g.setFont(fontBtn.deriveFont(18f));
+            g.setColor(Color.WHITE);
+            g.drawString(e.name, W/2-280, ry+30);
+
+            g.setFont(fontHUD.deriveFont(22f));
+            g.setColor(new Color(0x00E5FF));
+            String sc = String.format("%,d", e.score);
+            g.drawString(sc, W/2+80, ry+30);
+
+            g.setFont(fontSmall.deriveFont(12f));
+            g.setColor(Color.GRAY);
+            g.drawString(e.theme, W/2+220, ry+30);
+        }
+
+        drawMenuButton(g, W/2, H-70, 160, 50, "BACK", new Color(0x00E5FF), false);
+    }
+
+    void drawGameOver(Graphics2D g) {
+        drawAnimatedBG(g, new Color(0x1A0000), new Color(0x2A0A0A));
+
+        for (int glow=6;glow>=0;glow--) {
+            g.setColor(new Color(1f,0.2f,0.2f, 0.04f*glow));
+            g.setFont(fontTitle.deriveFont((float)(56+glow*2)));
+            FontMetrics fm=g.getFontMetrics();
+            g.drawString("GAME OVER", (W-fm.stringWidth("GAME OVER"))/2-glow, H/2-100+glow);
+        }
+        g.setColor(new Color(0xFF4757));
+        g.setFont(fontTitle.deriveFont(56f));
+        drawCenteredString(g, "GAME OVER", W/2, H/2-100);
+
+        if (player1 != null) {
+            g.setFont(fontHUD.deriveFont(24f));
+            g.setColor(new Color(0x00E5FF));
+            drawCenteredString(g, "PLAYER 1  ->  " + String.format("%,d", player1.score) + " pts", W/2, H/2-30);
+        }
+        if (player2 != null) {
+            g.setFont(fontHUD.deriveFont(24f));
+            g.setColor(new Color(0xFF4757));
+            drawCenteredString(g, "PLAYER 2  ->  " + String.format("%,d", player2.score) + " pts", W/2, H/2+10);
+
+            String winner = (player1.score >= player2.score) ? "PLAYER 1 WINS!" : "PLAYER 2 WINS!";
+            g.setFont(fontBtn.deriveFont(28f));
+            g.setColor(new Color(0xFFD700));
+            drawCenteredString(g, winner, W/2, H/2+55);
+        }
+
+        g.setFont(fontSmall.deriveFont(14f));
+        g.setColor(Color.GRAY);
+        drawCenteredString(g, "Time: " + formatTime(gameSeconds) + "  |  Difficulty Reached: " + difficultyLevel + "  |  Theme: " + currentTheme.label, W/2, H/2+90);
+
+        drawMenuButton(g, W/2-90, H/2+120, 140, 50, "RETRY",  new Color(0x00E5FF), false);
+        drawMenuButton(g, W/2+50, H/2+120, 140, 50, "MENU",   new Color(0xFF8C00), false);
+    }
+
+    void drawBackButton(Graphics2D g) {
+        g.setColor(new Color(255,255,255,30));
+        g.fillRoundRect(30, H-70, 120, 44, 8, 8);
+        g.setColor(new Color(0x00E5FF));
+        g.setStroke(new BasicStroke(1.5f));
+        g.drawRoundRect(30, H-70, 120, 44, 8, 8);
+        g.setFont(fontBtn.deriveFont(16f));
+        g.setColor(Color.WHITE);
+        drawCenteredString(g, "<- BACK", 90, H-70+27);
+        g.setStroke(new BasicStroke(1));
+    }
+
+    void drawCenteredString(Graphics2D g, String s, int cx, int cy) {
+        FontMetrics fm = g.getFontMetrics();
+        g.drawString(s, cx - fm.stringWidth(s)/2, cy);
+    }
+
+    String formatTime(int secs) {
+        return String.format("%02d:%02d", secs/60, secs%60);
+    }
+
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(VelocityRivals::new);
+    }
+}
+//JAVAEOF
+//echo "File written. Lines: $(wc -l < /home/claude/VelocityRivals/VelocityRivals.java)"
+
+
+
